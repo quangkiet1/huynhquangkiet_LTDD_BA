@@ -5,6 +5,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>_23DTHB5_HuynhQuangKiet</RootNamespace>
+    <UserSecretsId>ltdd-week7-23dthb5-huynhquangkiet-backend</UserSecretsId>
   </PropertyGroup>
 
   <ItemGroup>

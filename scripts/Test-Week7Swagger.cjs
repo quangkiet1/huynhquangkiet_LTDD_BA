@@ -1,7 +1,7 @@
 // Optional UI verification: requires playwright (or WEEK7_PLAYWRIGHT_MODULE).
 const { chromium } = require(process.env.WEEK7_PLAYWRIGHT_MODULE || 'playwright');
 const { randomUUID } = require('node:crypto');
-const baseUrl = process.argv[2] || 'http://localhost:5132';
+const baseUrl = process.argv[2] || 'http://127.0.0.1:5187';
 let stage = 'launch browser';
 
 (async () => {
@@ -57,23 +57,24 @@ let stage = 'launch browser';
     }
 
     const suffix = randomUUID().replaceAll('-', '').slice(0, 12);
-    const username = `swagger_${suffix}`;
+    const username = `swagger_user_${suffix}`;
+    const adminUsername = `swagger_admin_${suffix}`;
     const password = `W7!${randomUUID()}aA9`;
-    await execute('GET', '/api/Authenticate/me', null, 401, 'No token rejected');
-    await execute('POST', '/api/Authenticate/register', { username, password, email: `${username}@example.invalid`, initials: 'SW7' }, 200, 'Registration');
+    await execute('GET', '/api/ProductApi', null, 401, 'No token rejected');
+    await execute('POST', '/api/Authenticate/register', { username, password, email: `${username}@example.invalid`, initials: 'SW7', role: 'User' }, 200, 'User registration');
     await execute('POST', '/api/Authenticate/login', { username, password: `${password}wrong` }, 401, 'Wrong password rejected');
     const user = await execute('POST', '/api/Authenticate/login', { username, password }, 200, 'User login returns JWT');
     if (!user.token || user.token.split('.').length !== 3) throw new Error('Missing JWT');
     await authorize(user.token);
-    await execute('GET', '/api/Authenticate/me', null, 200, 'Bearer User accepted');
     await execute('GET', '/api/ProductApi', null, 200, 'User product listing');
-    await execute('GET', '/api/Authenticate/admin', null, 403, 'User forbidden at Admin endpoint');
+    await execute('POST', '/api/ProductApi', { name: 'Forbidden Swagger product', price: 1 }, 403, 'User forbidden from product creation');
+    await execute('POST', '/api/Authenticate/register', { username: adminUsername, password, email: `${adminUsername}@example.invalid`, initials: 'SW7', role: 'Admin' }, 200, 'Admin registration through local API');
     const admin = await execute('POST', '/api/Authenticate/login', {
-      username: process.env.DevelopmentAdmin__Username,
-      password: process.env.DevelopmentAdmin__Password
+      username: adminUsername,
+      password
     }, 200, 'Admin login');
     await authorize(admin.token);
-    await execute('GET', '/api/Authenticate/admin', null, 200, 'Admin endpoint accepted');
+    await execute('GET', '/api/ProductApi', null, 200, 'Admin product listing');
     console.log('ALL 9 SWAGGER UI CHECKS PASSED. No secrets printed.');
   } finally {
     await browser.close();

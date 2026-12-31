@@ -1,8 +1,8 @@
 using System.IdentityModel.Tokens.Jwt;
+using System.Net;
 using System.Security.Claims;
 using System.Text;
 using _23DTHB5_HuynhQuangKiet.Models;
-using _23DTHB5_HuynhQuangKiet.Models.Authenticate;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
@@ -12,81 +12,116 @@ namespace _23DTHB5_HuynhQuangKiet.Controllers;
 
 [ApiController]
 [Route("api/[controller]")]
-public sealed class AuthenticateController(
-    UserManager<User> userManager,
-    ApplicationDbcontext db,
-    JwtSettings jwtSettings) : ControllerBase
+public class AuthenticateController : ControllerBase
 {
+    private readonly UserManager<User> _userManager;
+    private readonly RoleManager<IdentityRole> _roleManager;
+    private readonly IConfiguration _configuration;
+    private readonly ApplicationDbContext _context;
+    private readonly IWebHostEnvironment _environment;
+
+    public AuthenticateController(
+        UserManager<User> userManager,
+        RoleManager<IdentityRole> roleManager,
+        IConfiguration configuration,
+        ApplicationDbContext context,
+        IWebHostEnvironment environment)
+    {
+        _userManager = userManager;
+        _roleManager = roleManager;
+        _configuration = configuration;
+        _context = context;
+        _environment = environment;
+    }
+
     [AllowAnonymous]
     [HttpPost("register")]
-    public async Task<IActionResult> Register(RegistrationModel model)
+    public async Task<IActionResult> Register([FromBody] RegistrationModel model)
     {
-        if (await userManager.FindByNameAsync(model.Username) is not null ||
-            await userManager.FindByEmailAsync(model.Email) is not null)
-            return BadRequest(new { status = false, message = "Username or email already exists." });
+        if (!ModelState.IsValid) return BadRequest(ModelState);
 
-        // Account creation and role assignment succeed or roll back together.
-        await using var transaction = await db.Database.BeginTransactionAsync();
-        var user = new User { UserName = model.Username, Email = model.Email, Initials = model.Initials };
-        var result = await userManager.CreateAsync(user, model.Password);
+        if (await _userManager.FindByNameAsync(model.Username) is not null)
+            return BadRequest(new { Status = false, Message = "User already exists" });
+        if (await _userManager.FindByEmailAsync(model.Email) is not null)
+            return BadRequest(new { Status = false, Message = "Email already exists" });
+
+        // Role selection is a local classroom feature, never a public Admin enrollment path.
+        if (model.Role == "Admin" &&
+            !(_environment.IsDevelopment() &&
+              _configuration.GetValue<bool>("Authentication:AllowLocalAdminRegistration") &&
+              HttpContext.Connection.RemoteIpAddress is { } address &&
+              IPAddress.IsLoopback(address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address)))
+            return StatusCode(StatusCodes.Status403Forbidden,
+                new { Status = false, Message = "Admin registration is available only in local Development practice" });
+
+        await using var transaction = await _context.Database.BeginTransactionAsync();
+        var user = new User
+        {
+            UserName = model.Username,
+            Email = model.Email,
+            Initials = model.Initials
+        };
+        var result = await _userManager.CreateAsync(user, model.Password);
         if (!result.Succeeded)
-            return BadRequest(new { status = false, message = "User creation failed.", errors = result.Errors.Select(e => new { e.Code, e.Description }) });
+            return BadRequest(new
+            {
+                Status = false,
+                Message = "User creation failed",
+                Errors = result.Errors.Select(error => new { error.Code, error.Description })
+            });
 
-        var roleResult = await userManager.AddToRoleAsync(user, "User");
-        if (!roleResult.Succeeded)
-            return StatusCode(500, new { status = false, message = "User role assignment failed." });
+        if (!string.IsNullOrEmpty(model.Role))
+        {
+            if (!await _roleManager.RoleExistsAsync(model.Role))
+            {
+                var roleResult = await _roleManager.CreateAsync(new IdentityRole(model.Role));
+                if (!roleResult.Succeeded)
+                    return StatusCode(500, new { Status = false, Message = "Role creation failed" });
+            }
+
+            var assignmentResult = await _userManager.AddToRoleAsync(user, model.Role);
+            if (!assignmentResult.Succeeded)
+                return StatusCode(500, new { Status = false, Message = "Role assignment failed" });
+        }
 
         await transaction.CommitAsync();
-        return Ok(new { status = true, message = "User created successfully." });
+        return Ok(new { Status = true, Message = "User created successfully" });
     }
 
     [AllowAnonymous]
     [HttpPost("login")]
-    public async Task<IActionResult> Login(LoginModel model)
+    public async Task<IActionResult> Login([FromBody] LoginModel model)
     {
-        var user = await userManager.FindByNameAsync(model.Username);
-        if (user is null || !await userManager.CheckPasswordAsync(user, model.Password))
-            return Unauthorized(new { status = false, message = "Invalid username or password." });
+        if (!ModelState.IsValid) return BadRequest(ModelState);
 
-        var roles = await userManager.GetRolesAsync(user);
-        var claims = new List<Claim>
+        var user = await _userManager.FindByNameAsync(model.Username);
+        if (user is null || !await _userManager.CheckPasswordAsync(user, model.Password))
+            return Unauthorized(new { Status = false, Message = "Invalid username or password" });
+
+        var userRoles = await _userManager.GetRolesAsync(user);
+        var authClaims = new List<Claim>
         {
-            new(JwtRegisteredClaimNames.Sub, user.Id),
-            new(JwtRegisteredClaimNames.UniqueName, user.UserName!),
+            new(ClaimTypes.Name, user.UserName!),
             new(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString())
         };
-        claims.AddRange(roles.Select(role => new Claim("role", role)));
-        var now = DateTime.UtcNow;
-        var expires = now.AddHours(jwtSettings.TokenExpiryTimeInHour);
-        var jwt = new JwtSecurityToken(
-            issuer: jwtSettings.ValidIssuer,
-            audience: jwtSettings.ValidAudience,
-            claims: claims,
-            notBefore: now,
-            expires: expires,
-            signingCredentials: new SigningCredentials(
-                new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtSettings.Secret)),
-                SecurityAlgorithms.HmacSha256));
+        foreach (var userRole in userRoles)
+            authClaims.Add(new Claim(ClaimTypes.Role, userRole));
 
-        return Ok(new
-        {
-            status = true,
-            message = "Logged in successfully.",
-            token = new JwtSecurityTokenHandler().WriteToken(jwt),
-            expiration = expires
-        });
+        var token = GenerateToken(authClaims);
+        return Ok(new { Status = true, Message = "Logged in successfully", Token = token });
     }
 
-    [Authorize]
-    [HttpGet("me")]
-    public IActionResult Me() => Ok(new
+    private string GenerateToken(IEnumerable<Claim> claims)
     {
-        id = User.FindFirstValue(JwtRegisteredClaimNames.Sub),
-        username = User.Identity!.Name,
-        roles = User.FindAll("role").Select(c => c.Value)
-    });
-
-    [Authorize(Roles = "Admin")]
-    [HttpGet("admin")]
-    public IActionResult Admin() => Ok(new { message = "Admin access granted." });
+        var jwtSettings = _configuration.GetSection("JWTKey");
+        var authSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtSettings["Secret"]!));
+        var token = new JwtSecurityToken(
+            issuer: jwtSettings["Issuer"],
+            audience: jwtSettings["Audience"],
+            claims: claims,
+            notBefore: DateTime.UtcNow,
+            expires: DateTime.UtcNow.AddHours(jwtSettings.GetValue<double>("Expiry")),
+            signingCredentials: new SigningCredentials(authSigningKey, SecurityAlgorithms.HmacSha256));
+        return new JwtSecurityTokenHandler().WriteToken(token);
+    }
 }

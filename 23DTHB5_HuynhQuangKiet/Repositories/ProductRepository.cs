@@ -6,8 +6,8 @@ namespace _23DTHB5_HuynhQuangKiet.Repositories
     public class ProductRepository : IproductRepository
     {
         //làm SQL 
-        private readonly ApplicationDbcontext _context;
-        public ProductRepository(ApplicationDbcontext context)
+        private readonly ApplicationDbContext _context;
+        public ProductRepository(ApplicationDbContext context)
         {
             _context = context;
         }

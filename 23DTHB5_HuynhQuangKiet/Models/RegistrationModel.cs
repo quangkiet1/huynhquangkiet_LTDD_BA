@@ -1,6 +1,6 @@
 using System.ComponentModel.DataAnnotations;
 
-namespace _23DTHB5_HuynhQuangKiet.Models.Authenticate;
+namespace _23DTHB5_HuynhQuangKiet.Models;
 
 public sealed class RegistrationModel
 {
@@ -15,4 +15,7 @@ public sealed class RegistrationModel
 
     [StringLength(5)]
     public string? Initials { get; set; }
+
+    [RegularExpression("^(Admin|User)$", ErrorMessage = "Role must be Admin or User.")]
+    public string? Role { get; set; }
 }

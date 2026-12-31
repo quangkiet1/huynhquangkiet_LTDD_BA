@@ -1,6 +1,6 @@
 using System.ComponentModel.DataAnnotations;
 
-namespace _23DTHB5_HuynhQuangKiet.Models.Authenticate;
+namespace _23DTHB5_HuynhQuangKiet.Models;
 
 public sealed class LoginModel
 {

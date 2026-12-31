@@ -1,0 +1,939 @@
+diff --git a/23DTHB5_HuynhQuangKiet/23DTHB5_HuynhQuangKiet.csproj b/23DTHB5_HuynhQuangKiet/23DTHB5_HuynhQuangKiet.csproj
+index e3b17c3..23fd455 100644
+--- a/23DTHB5_HuynhQuangKiet/23DTHB5_HuynhQuangKiet.csproj
++++ b/23DTHB5_HuynhQuangKiet/23DTHB5_HuynhQuangKiet.csproj
+@@ -5,6 +5,7 @@
+     <Nullable>enable</Nullable>
+     <ImplicitUsings>enable</ImplicitUsings>
+     <RootNamespace>_23DTHB5_HuynhQuangKiet</RootNamespace>
++    <UserSecretsId>ltdd-week7-23dthb5-huynhquangkiet-backend</UserSecretsId>
+   </PropertyGroup>
+ 
+   <ItemGroup>
+diff --git a/23DTHB5_HuynhQuangKiet/Authentication/IdentitySeeder.cs b/23DTHB5_HuynhQuangKiet/Authentication/IdentitySeeder.cs
+deleted file mode 100644
+index 1c586f5..0000000
+--- a/23DTHB5_HuynhQuangKiet/Authentication/IdentitySeeder.cs
++++ /dev/null
+@@ -1,51 +0,0 @@
+-using _23DTHB5_HuynhQuangKiet.Models;
+-using Microsoft.AspNetCore.Identity;
+-using Microsoft.EntityFrameworkCore;
+-
+-namespace _23DTHB5_HuynhQuangKiet.Authentication;
+-
+-public static class IdentitySeeder
+-{
+-    public static async Task SeedAsync(IServiceProvider services, IConfiguration configuration, bool isDevelopment)
+-    {
+-        await using var scope = services.CreateAsyncScope();
+-        var roles = scope.ServiceProvider.GetRequiredService<RoleManager<IdentityRole>>();
+-        foreach (var role in new[] { "Admin", "User" })
+-        {
+-            if (!await roles.RoleExistsAsync(role))
+-                EnsureSuccess(await roles.CreateAsync(new IdentityRole(role)));
+-        }
+-
+-        if (!isDevelopment || !configuration.GetValue<bool>("DevelopmentAdmin:Enabled"))
+-            return;
+-
+-        var username = configuration["DevelopmentAdmin:Username"];
+-        var email = configuration["DevelopmentAdmin:Email"];
+-        var password = configuration["DevelopmentAdmin:Password"];
+-        if (string.IsNullOrWhiteSpace(username) || string.IsNullOrWhiteSpace(email) || string.IsNullOrWhiteSpace(password))
+-            throw new InvalidOperationException("DevelopmentAdmin requires Username, Email and Password from server configuration.");
+-
+-        var users = scope.ServiceProvider.GetRequiredService<UserManager<User>>();
+-        var existing = await users.FindByNameAsync(username);
+-        if (existing is not null)
+-        {
+-            // Never elevate an account that could have been created by public registration.
+-            if (!await users.IsInRoleAsync(existing, "Admin"))
+-                throw new InvalidOperationException("DevelopmentAdmin username already belongs to a non-admin account. Choose a new username.");
+-            return;
+-        }
+-
+-        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbcontext>();
+-        await using var transaction = await db.Database.BeginTransactionAsync();
+-        var admin = new User { UserName = username, Email = email, Initials = "ADMIN" };
+-        EnsureSuccess(await users.CreateAsync(admin, password));
+-        EnsureSuccess(await users.AddToRoleAsync(admin, "Admin"));
+-        await transaction.CommitAsync();
+-    }
+-
+-    private static void EnsureSuccess(IdentityResult result)
+-    {
+-        if (!result.Succeeded)
+-            throw new InvalidOperationException("Identity initialization failed: " + string.Join(", ", result.Errors.Select(e => e.Code)));
+-    }
+-}
+diff --git a/23DTHB5_HuynhQuangKiet/Controllers/AuthenticateController.cs b/23DTHB5_HuynhQuangKiet/Controllers/AuthenticateController.cs
+index 4c5a988..9900996 100644
+--- a/23DTHB5_HuynhQuangKiet/Controllers/AuthenticateController.cs
++++ b/23DTHB5_HuynhQuangKiet/Controllers/AuthenticateController.cs
+@@ -1,8 +1,8 @@
+ using System.IdentityModel.Tokens.Jwt;
++using System.Net;
+ using System.Security.Claims;
+ using System.Text;
+ using _23DTHB5_HuynhQuangKiet.Models;
+-using _23DTHB5_HuynhQuangKiet.Models.Authenticate;
+ using Microsoft.AspNetCore.Authorization;
+ using Microsoft.AspNetCore.Identity;
+ using Microsoft.AspNetCore.Mvc;
+@@ -12,81 +12,116 @@ namespace _23DTHB5_HuynhQuangKiet.Controllers;
+ 
+ [ApiController]
+ [Route("api/[controller]")]
+-public sealed class AuthenticateController(
+-    UserManager<User> userManager,
+-    ApplicationDbcontext db,
+-    JwtSettings jwtSettings) : ControllerBase
++public class AuthenticateController : ControllerBase
+ {
++    private readonly UserManager<User> _userManager;
++    private readonly RoleManager<IdentityRole> _roleManager;
++    private readonly IConfiguration _configuration;
++    private readonly ApplicationDbContext _context;
++    private readonly IWebHostEnvironment _environment;
++
++    public AuthenticateController(
++        UserManager<User> userManager,
++        RoleManager<IdentityRole> roleManager,
++        IConfiguration configuration,
++        ApplicationDbContext context,
++        IWebHostEnvironment environment)
++    {
++        _userManager = userManager;
++        _roleManager = roleManager;
++        _configuration = configuration;
++        _context = context;
++        _environment = environment;
++    }
++
+     [AllowAnonymous]
+     [HttpPost("register")]
+-    public async Task<IActionResult> Register(RegistrationModel model)
++    public async Task<IActionResult> Register([FromBody] RegistrationModel model)
+     {
+-        if (await userManager.FindByNameAsync(model.Username) is not null ||
+-            await userManager.FindByEmailAsync(model.Email) is not null)
+-            return BadRequest(new { status = false, message = "Username or email already exists." });
++        if (!ModelState.IsValid) return BadRequest(ModelState);
+ 
+-        // Account creation and role assignment succeed or roll back together.
+-        await using var transaction = await db.Database.BeginTransactionAsync();
+-        var user = new User { UserName = model.Username, Email = model.Email, Initials = model.Initials };
+-        var result = await userManager.CreateAsync(user, model.Password);
++        if (await _userManager.FindByNameAsync(model.Username) is not null)
++            return BadRequest(new { Status = false, Message = "User already exists" });
++        if (await _userManager.FindByEmailAsync(model.Email) is not null)
++            return BadRequest(new { Status = false, Message = "Email already exists" });
++
++        // Role selection is a local classroom feature, never a public Admin enrollment path.
++        if (model.Role == "Admin" &&
++            !(_environment.IsDevelopment() &&
++              _configuration.GetValue<bool>("Authentication:AllowLocalAdminRegistration") &&
++              HttpContext.Connection.RemoteIpAddress is { } address &&
++              IPAddress.IsLoopback(address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address)))
++            return StatusCode(StatusCodes.Status403Forbidden,
++                new { Status = false, Message = "Admin registration is available only in local Development practice" });
++
++        await using var transaction = await _context.Database.BeginTransactionAsync();
++        var user = new User
++        {
++            UserName = model.Username,
++            Email = model.Email,
++            Initials = model.Initials
++        };
++        var result = await _userManager.CreateAsync(user, model.Password);
+         if (!result.Succeeded)
+-            return BadRequest(new { status = false, message = "User creation failed.", errors = result.Errors.Select(e => new { e.Code, e.Description }) });
++            return BadRequest(new
++            {
++                Status = false,
++                Message = "User creation failed",
++                Errors = result.Errors.Select(error => new { error.Code, error.Description })
++            });
+ 
+-        var roleResult = await userManager.AddToRoleAsync(user, "User");
+-        if (!roleResult.Succeeded)
+-            return StatusCode(500, new { status = false, message = "User role assignment failed." });
++        if (!string.IsNullOrEmpty(model.Role))
++        {
++            if (!await _roleManager.RoleExistsAsync(model.Role))
++            {
++                var roleResult = await _roleManager.CreateAsync(new IdentityRole(model.Role));
++                if (!roleResult.Succeeded)
++                    return StatusCode(500, new { Status = false, Message = "Role creation failed" });
++            }
++
++            var assignmentResult = await _userManager.AddToRoleAsync(user, model.Role);
++            if (!assignmentResult.Succeeded)
++                return StatusCode(500, new { Status = false, Message = "Role assignment failed" });
++        }
+ 
+         await transaction.CommitAsync();
+-        return Ok(new { status = true, message = "User created successfully." });
++        return Ok(new { Status = true, Message = "User created successfully" });
+     }
+ 
+     [AllowAnonymous]
+     [HttpPost("login")]
+-    public async Task<IActionResult> Login(LoginModel model)
++    public async Task<IActionResult> Login([FromBody] LoginModel model)
+     {
+-        var user = await userManager.FindByNameAsync(model.Username);
+-        if (user is null || !await userManager.CheckPasswordAsync(user, model.Password))
+-            return Unauthorized(new { status = false, message = "Invalid username or password." });
++        if (!ModelState.IsValid) return BadRequest(ModelState);
+ 
+-        var roles = await userManager.GetRolesAsync(user);
+-        var claims = new List<Claim>
++        var user = await _userManager.FindByNameAsync(model.Username);
++        if (user is null || !await _userManager.CheckPasswordAsync(user, model.Password))
++            return Unauthorized(new { Status = false, Message = "Invalid username or password" });
++
++        var userRoles = await _userManager.GetRolesAsync(user);
++        var authClaims = new List<Claim>
+         {
+-            new(JwtRegisteredClaimNames.Sub, user.Id),
+-            new(JwtRegisteredClaimNames.UniqueName, user.UserName!),
++            new(ClaimTypes.Name, user.UserName!),
+             new(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString())
+         };
+-        claims.AddRange(roles.Select(role => new Claim("role", role)));
+-        var now = DateTime.UtcNow;
+-        var expires = now.AddHours(jwtSettings.TokenExpiryTimeInHour);
+-        var jwt = new JwtSecurityToken(
+-            issuer: jwtSettings.ValidIssuer,
+-            audience: jwtSettings.ValidAudience,
+-            claims: claims,
+-            notBefore: now,
+-            expires: expires,
+-            signingCredentials: new SigningCredentials(
+-                new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtSettings.Secret)),
+-                SecurityAlgorithms.HmacSha256));
++        foreach (var userRole in userRoles)
++            authClaims.Add(new Claim(ClaimTypes.Role, userRole));
+ 
+-        return Ok(new
+-        {
+-            status = true,
+-            message = "Logged in successfully.",
+-            token = new JwtSecurityTokenHandler().WriteToken(jwt),
+-            expiration = expires
+-        });
++        var token = GenerateToken(authClaims);
++        return Ok(new { Status = true, Message = "Logged in successfully", Token = token });
+     }
+ 
+-    [Authorize]
+-    [HttpGet("me")]
+-    public IActionResult Me() => Ok(new
++    private string GenerateToken(IEnumerable<Claim> claims)
+     {
+-        id = User.FindFirstValue(JwtRegisteredClaimNames.Sub),
+-        username = User.Identity!.Name,
+-        roles = User.FindAll("role").Select(c => c.Value)
+-    });
+-
+-    [Authorize(Roles = "Admin")]
+-    [HttpGet("admin")]
+-    public IActionResult Admin() => Ok(new { message = "Admin access granted." });
++        var jwtSettings = _configuration.GetSection("JWTKey");
++        var authSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtSettings["Secret"]!));
++        var token = new JwtSecurityToken(
++            issuer: jwtSettings["Issuer"],
++            audience: jwtSettings["Audience"],
++            claims: claims,
++            notBefore: DateTime.UtcNow,
++            expires: DateTime.UtcNow.AddHours(jwtSettings.GetValue<double>("Expiry")),
++            signingCredentials: new SigningCredentials(authSigningKey, SecurityAlgorithms.HmacSha256));
++        return new JwtSecurityTokenHandler().WriteToken(token);
++    }
+ }
+diff --git a/23DTHB5_HuynhQuangKiet/Controllers/ProductApiController.cs b/23DTHB5_HuynhQuangKiet/Controllers/ProductApiController.cs
+index 6d130d4..ea9fd5c 100644
+--- a/23DTHB5_HuynhQuangKiet/Controllers/ProductApiController.cs
++++ b/23DTHB5_HuynhQuangKiet/Controllers/ProductApiController.cs
+@@ -6,7 +6,7 @@ using Microsoft.AspNetCore.Authorization;
+ 
+ [Route("api/[controller]")]
+ [ApiController]
+-[Authorize]
++[Authorize(Roles = "Admin,User")]
+ public class ProductApiController : ControllerBase
+ {
+     private readonly IproductRepository _productRepository;
+diff --git a/23DTHB5_HuynhQuangKiet/Migrations/20261224065339_khoiTaoModels.Designer.cs b/23DTHB5_HuynhQuangKiet/Migrations/20261224065339_khoiTaoModels.Designer.cs
+index 6d4b94f..cd22296 100644
+--- a/23DTHB5_HuynhQuangKiet/Migrations/20261224065339_khoiTaoModels.Designer.cs
++++ b/23DTHB5_HuynhQuangKiet/Migrations/20261224065339_khoiTaoModels.Designer.cs
+@@ -10,7 +10,7 @@ using _23DTHB5_HuynhQuangKiet.Models;
+ 
+ namespace _23DTHB5_HuynhQuangKiet.Migrations
+ {
+-    [DbContext(typeof(ApplicationDbcontext))]
++    [DbContext(typeof(ApplicationDbContext))]
+     [Migration("20261224065339_khoiTaoModels")]
+     partial class khoiTaoModels
+     {
+diff --git a/23DTHB5_HuynhQuangKiet/Migrations/20261224065520_InitialModel.Designer.cs b/23DTHB5_HuynhQuangKiet/Migrations/20261224065520_InitialModel.Designer.cs
+index 2179033..18f2a9c 100644
+--- a/23DTHB5_HuynhQuangKiet/Migrations/20261224065520_InitialModel.Designer.cs
++++ b/23DTHB5_HuynhQuangKiet/Migrations/20261224065520_InitialModel.Designer.cs
+@@ -10,7 +10,7 @@ using _23DTHB5_HuynhQuangKiet.Models;
+ 
+ namespace _23DTHB5_HuynhQuangKiet.Migrations
+ {
+-    [DbContext(typeof(ApplicationDbcontext))]
++    [DbContext(typeof(ApplicationDbContext))]
+     [Migration("20261224065520_InitialModel")]
+     partial class InitialModel
+     {
+diff --git a/23DTHB5_HuynhQuangKiet/Migrations/20261224091025_AddProductImage.Designer.cs b/23DTHB5_HuynhQuangKiet/Migrations/20261224091025_AddProductImage.Designer.cs
+index 65318d9..500d848 100644
+--- a/23DTHB5_HuynhQuangKiet/Migrations/20261224091025_AddProductImage.Designer.cs
++++ b/23DTHB5_HuynhQuangKiet/Migrations/20261224091025_AddProductImage.Designer.cs
+@@ -10,7 +10,7 @@ using _23DTHB5_HuynhQuangKiet.Models;
+ 
+ namespace _23DTHB5_HuynhQuangKiet.Migrations
+ {
+-    [DbContext(typeof(ApplicationDbcontext))]
++    [DbContext(typeof(ApplicationDbContext))]
+     [Migration("20261224091025_AddProductImage")]
+     partial class AddProductImage
+     {
+diff --git a/23DTHB5_HuynhQuangKiet/Migrations/20261231060800_themIdentityUser.Designer.cs b/23DTHB5_HuynhQuangKiet/Migrations/20261231060800_themIdentityUser.Designer.cs
+index dec25c7..2a05373 100644
+--- a/23DTHB5_HuynhQuangKiet/Migrations/20261231060800_themIdentityUser.Designer.cs
++++ b/23DTHB5_HuynhQuangKiet/Migrations/20261231060800_themIdentityUser.Designer.cs
+@@ -11,7 +11,7 @@ using _23DTHB5_HuynhQuangKiet.Models;
+ 
+ namespace _23DTHB5_HuynhQuangKiet.Migrations
+ {
+-    [DbContext(typeof(ApplicationDbcontext))]
++    [DbContext(typeof(ApplicationDbContext))]
+     [Migration("20261231060800_themIdentityUser")]
+     partial class themIdentityUser
+     {
+diff --git a/23DTHB5_HuynhQuangKiet/Migrations/ApplicationDbcontextModelSnapshot.cs b/23DTHB5_HuynhQuangKiet/Migrations/ApplicationDbContextModelSnapshot.cs
+similarity index 99%
+rename from 23DTHB5_HuynhQuangKiet/Migrations/ApplicationDbcontextModelSnapshot.cs
+rename to 23DTHB5_HuynhQuangKiet/Migrations/ApplicationDbContextModelSnapshot.cs
+index 818de1d..1f4dcbd 100644
+--- a/23DTHB5_HuynhQuangKiet/Migrations/ApplicationDbcontextModelSnapshot.cs
++++ b/23DTHB5_HuynhQuangKiet/Migrations/ApplicationDbContextModelSnapshot.cs
+@@ -10,8 +10,8 @@ using _23DTHB5_HuynhQuangKiet.Models;
+ 
+ namespace _23DTHB5_HuynhQuangKiet.Migrations
+ {
+-    [DbContext(typeof(ApplicationDbcontext))]
+-    partial class ApplicationDbcontextModelSnapshot : ModelSnapshot
++    [DbContext(typeof(ApplicationDbContext))]
++    partial class ApplicationDbContextModelSnapshot : ModelSnapshot
+     {
+         protected override void BuildModel(ModelBuilder modelBuilder)
+         {
+diff --git a/23DTHB5_HuynhQuangKiet/Models/ApplicationDbcontext.cs b/23DTHB5_HuynhQuangKiet/Models/ApplicationDbContext.cs
+similarity index 80%
+rename from 23DTHB5_HuynhQuangKiet/Models/ApplicationDbcontext.cs
+rename to 23DTHB5_HuynhQuangKiet/Models/ApplicationDbContext.cs
+index b297a2f..8f87adf 100644
+--- a/23DTHB5_HuynhQuangKiet/Models/ApplicationDbcontext.cs
++++ b/23DTHB5_HuynhQuangKiet/Models/ApplicationDbContext.cs
+@@ -3,9 +3,9 @@ using Microsoft.EntityFrameworkCore;
+ 
+ namespace _23DTHB5_HuynhQuangKiet.Models
+ {
+-    public class ApplicationDbcontext : IdentityDbContext<User>
++    public class ApplicationDbContext : IdentityDbContext<User>
+     {
+-        public ApplicationDbcontext(DbContextOptions<ApplicationDbcontext> options) : base(options)
++        public ApplicationDbContext(DbContextOptions<ApplicationDbContext> options) : base(options)
+         {
+         }
+ 
+diff --git a/23DTHB5_HuynhQuangKiet/Models/Authenticate/JwtSettings.cs b/23DTHB5_HuynhQuangKiet/Models/Authenticate/JwtSettings.cs
+deleted file mode 100644
+index 4828c00..0000000
+--- a/23DTHB5_HuynhQuangKiet/Models/Authenticate/JwtSettings.cs
++++ /dev/null
+@@ -1,9 +0,0 @@
+-namespace _23DTHB5_HuynhQuangKiet.Models.Authenticate;
+-
+-public sealed class JwtSettings
+-{
+-    public string Secret { get; set; } = string.Empty;
+-    public string ValidIssuer { get; set; } = string.Empty;
+-    public string ValidAudience { get; set; } = string.Empty;
+-    public double TokenExpiryTimeInHour { get; set; } = 1;
+-}
+diff --git a/23DTHB5_HuynhQuangKiet/Models/Authenticate/LoginModel.cs b/23DTHB5_HuynhQuangKiet/Models/Authenticate/LoginModel.cs
+deleted file mode 100644
+index 4a28486..0000000
+--- a/23DTHB5_HuynhQuangKiet/Models/Authenticate/LoginModel.cs
++++ /dev/null
+@@ -1,12 +0,0 @@
+-using System.ComponentModel.DataAnnotations;
+-
+-namespace _23DTHB5_HuynhQuangKiet.Models.Authenticate;
+-
+-public sealed class LoginModel
+-{
+-    [Required]
+-    public string Username { get; set; } = string.Empty;
+-
+-    [Required]
+-    public string Password { get; set; } = string.Empty;
+-}
+diff --git a/23DTHB5_HuynhQuangKiet/Models/Authenticate/RegistrationModel.cs b/23DTHB5_HuynhQuangKiet/Models/Authenticate/RegistrationModel.cs
+deleted file mode 100644
+index 68158b2..0000000
+--- a/23DTHB5_HuynhQuangKiet/Models/Authenticate/RegistrationModel.cs
++++ /dev/null
+@@ -1,18 +0,0 @@
+-using System.ComponentModel.DataAnnotations;
+-
+-namespace _23DTHB5_HuynhQuangKiet.Models.Authenticate;
+-
+-public sealed class RegistrationModel
+-{
+-    [Required, StringLength(256)]
+-    public string Username { get; set; } = string.Empty;
+-
+-    [Required, EmailAddress, StringLength(256)]
+-    public string Email { get; set; } = string.Empty;
+-
+-    [Required, MinLength(6)]
+-    public string Password { get; set; } = string.Empty;
+-
+-    [StringLength(5)]
+-    public string? Initials { get; set; }
+-}
+diff --git a/23DTHB5_HuynhQuangKiet/Program.cs b/23DTHB5_HuynhQuangKiet/Program.cs
+index aa85334..5bad0e7 100644
+--- a/23DTHB5_HuynhQuangKiet/Program.cs
++++ b/23DTHB5_HuynhQuangKiet/Program.cs
+@@ -1,40 +1,41 @@
+ using _23DTHB5_HuynhQuangKiet.Models;
+ using _23DTHB5_HuynhQuangKiet.Repositories;
+ using Microsoft.EntityFrameworkCore;
+-using _23DTHB5_HuynhQuangKiet.Authentication;
+-using _23DTHB5_HuynhQuangKiet.Models.Authenticate;
+ using Microsoft.AspNetCore.Authentication.JwtBearer;
+ using Microsoft.AspNetCore.Identity;
+ using Microsoft.IdentityModel.Tokens;
+ using Microsoft.OpenApi;
+-using System.Security.Cryptography;
++using System.Security.Claims;
+ using System.Text;
+ 
+ var builder = WebApplication.CreateBuilder(args);
+-builder.Services.AddDbContext<ApplicationDbcontext>(options =>
++builder.Services.AddDbContext<ApplicationDbContext>(options =>
+ options.UseSqlServer(builder.Configuration.GetConnectionString("DefaultConnection")));
+ 
+-builder.Services.AddIdentityCore<User>(options => options.User.RequireUniqueEmail = true)
+-    .AddRoles<IdentityRole>()
+-    .AddEntityFrameworkStores<ApplicationDbcontext>();
++builder.Services.AddIdentity<User, IdentityRole>(options => options.User.RequireUniqueEmail = true)
++    .AddEntityFrameworkStores<ApplicationDbContext>()
++    .AddDefaultTokenProviders();
+ 
+-var jwtSettings = builder.Configuration.GetSection("JWTKey").Get<JwtSettings>() ?? new JwtSettings();
+-if (string.IsNullOrWhiteSpace(jwtSettings.Secret) && builder.Environment.IsDevelopment())
+-{
+-    // Development convenience: never persisted or printed; restart invalidates old tokens.
+-    jwtSettings.Secret = Convert.ToBase64String(RandomNumberGenerator.GetBytes(64));
+-}
+-if (Encoding.UTF8.GetByteCount(jwtSettings.Secret) < 32 ||
+-    string.IsNullOrWhiteSpace(jwtSettings.ValidIssuer) ||
+-    string.IsNullOrWhiteSpace(jwtSettings.ValidAudience) ||
+-    !double.IsFinite(jwtSettings.TokenExpiryTimeInHour) ||
+-    jwtSettings.TokenExpiryTimeInHour <= 0 || jwtSettings.TokenExpiryTimeInHour > 24)
+-    throw new InvalidOperationException("Configure JWTKey with a secret of at least 32 bytes, issuer, audience and expiry in (0, 24] hours.");
++var jwtSettings = builder.Configuration.GetSection("JWTKey");
++var secret = jwtSettings["Secret"];
++var expiry = jwtSettings.GetValue<double>("Expiry");
++if (string.IsNullOrWhiteSpace(secret) || Encoding.UTF8.GetByteCount(secret) < 32 ||
++    string.IsNullOrWhiteSpace(jwtSettings["Issuer"]) ||
++    string.IsNullOrWhiteSpace(jwtSettings["Audience"]) ||
++    !double.IsFinite(expiry) || expiry <= 0 || expiry > 24)
++    throw new InvalidOperationException("Configure JWTKey:Secret (at least 32 bytes), Issuer, Audience and Expiry in (0,24] hours. Use development user secrets or server environment variables.");
+ 
+-builder.Services.AddSingleton(jwtSettings);
+-builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
++builder.Services.AddAuthentication(options =>
++    {
++        options.DefaultScheme = JwtBearerDefaults.AuthenticationScheme;
++        options.DefaultAuthenticateScheme = JwtBearerDefaults.AuthenticationScheme;
++        options.DefaultChallengeScheme = JwtBearerDefaults.AuthenticationScheme;
++        options.DefaultForbidScheme = JwtBearerDefaults.AuthenticationScheme;
++    })
+     .AddJwtBearer(options =>
+     {
++        options.SaveToken = true;
++        options.RequireHttpsMetadata = !builder.Environment.IsDevelopment();
+         options.MapInboundClaims = false;
+         options.TokenValidationParameters = new TokenValidationParameters
+         {
+@@ -42,11 +43,11 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+             ValidateAudience = true,
+             ValidateLifetime = true,
+             ValidateIssuerSigningKey = true,
+-            ValidIssuer = jwtSettings.ValidIssuer,
+-            ValidAudience = jwtSettings.ValidAudience,
+-            IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtSettings.Secret)),
+-            NameClaimType = "unique_name",
+-            RoleClaimType = "role",
++            ValidIssuer = jwtSettings["Issuer"],
++            ValidAudience = jwtSettings["Audience"],
++            IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(secret)),
++            NameClaimType = ClaimTypes.Name,
++            RoleClaimType = ClaimTypes.Role,
+             ClockSkew = TimeSpan.Zero,
+             ValidAlgorithms = [SecurityAlgorithms.HmacSha256]
+         };
+@@ -87,7 +88,19 @@ builder.Services.AddCors(options =>
+ 
+ var app = builder.Build();
+ 
+-await IdentitySeeder.SeedAsync(app.Services, app.Configuration, app.Environment.IsDevelopment());
++using (var scope = app.Services.CreateScope())
++{
++    var roleManager = scope.ServiceProvider.GetRequiredService<RoleManager<IdentityRole>>();
++    foreach (var role in new[] { "Admin", "User" })
++    {
++        if (!await roleManager.RoleExistsAsync(role))
++        {
++            var result = await roleManager.CreateAsync(new IdentityRole(role));
++            if (!result.Succeeded)
++                throw new InvalidOperationException("Role initialization failed: " + string.Join(", ", result.Errors.Select(error => error.Code)));
++        }
++    }
++}
+ 
+ // Middleware for production error handling
+ if (!app.Environment.IsDevelopment())
+diff --git a/23DTHB5_HuynhQuangKiet/Repositories/ProductRepository.cs b/23DTHB5_HuynhQuangKiet/Repositories/ProductRepository.cs
+index 3dd5659..bc1a616 100644
+--- a/23DTHB5_HuynhQuangKiet/Repositories/ProductRepository.cs
++++ b/23DTHB5_HuynhQuangKiet/Repositories/ProductRepository.cs
+@@ -6,8 +6,8 @@ namespace _23DTHB5_HuynhQuangKiet.Repositories
+     public class ProductRepository : IproductRepository
+     {
+         //làm SQL 
+-        private readonly ApplicationDbcontext _context;
+-        public ProductRepository(ApplicationDbcontext context)
++        private readonly ApplicationDbContext _context;
++        public ProductRepository(ApplicationDbContext context)
+         {
+             _context = context;
+         }
+@@ -49,4 +49,4 @@ namespace _23DTHB5_HuynhQuangKiet.Repositories
+             }
+         }
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/23DTHB5_HuynhQuangKiet/appsettings.Development.json b/23DTHB5_HuynhQuangKiet/appsettings.Development.json
+index 13afc27..c0fd81f 100644
+--- a/23DTHB5_HuynhQuangKiet/appsettings.Development.json
++++ b/23DTHB5_HuynhQuangKiet/appsettings.Development.json
+@@ -1,6 +1,6 @@
+ {
+-  "DevelopmentAdmin": {
+-    "Enabled": false
++  "Authentication": {
++    "AllowLocalAdminRegistration": true
+   },
+   "Logging": {
+     "LogLevel": {
+diff --git a/23DTHB5_HuynhQuangKiet/appsettings.json b/23DTHB5_HuynhQuangKiet/appsettings.json
+index a9ad113..aa32e46 100644
+--- a/23DTHB5_HuynhQuangKiet/appsettings.json
++++ b/23DTHB5_HuynhQuangKiet/appsettings.json
+@@ -3,9 +3,9 @@
+     "DefaultConnection": "Server=localhost\\SQLEXPRESS;Database=23DTHB5_HuynhQuangKiet;Trusted_Connection=True;TrustServerCertificate=True"
+   },
+   "JWTKey": {
+-    "ValidIssuer": "Week7ProductApi",
+-    "ValidAudience": "Week7Flutter",
+-    "TokenExpiryTimeInHour": 1
++    "Issuer": "https://localhost:7029",
++    "Audience": "https://localhost:7029",
++    "Expiry": 1
+   },
+   "Logging": {
+     "LogLevel": {
+diff --git a/scripts/Run-Week7Checks.ps1 b/scripts/Run-Week7Checks.ps1
+index 6e67439..ae26133 100644
+--- a/scripts/Run-Week7Checks.ps1
++++ b/scripts/Run-Week7Checks.ps1
+@@ -1,38 +1,47 @@
+-param([string]$BaseUrl = 'http://localhost:5132', [switch]$Swagger)
++param(
++    [string]$BaseUrl = 'http://127.0.0.1:5187',
++    [ValidateSet('Debug','Release')][string]$Configuration = 'Release',
++    [ValidateSet('Development','Production')][string]$Environment = 'Development',
++    [switch]$DisableLocalAdminRegistration,
++    [switch]$Swagger
++)
+ $ErrorActionPreference = 'Stop'
+ $projectDir = Join-Path (Split-Path $PSScriptRoot -Parent) '23DTHB5_HuynhQuangKiet'
+ $logDir = Join-Path (Split-Path $PSScriptRoot -Parent) '.artifacts'
+ New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+-$names = @('ASPNETCORE_ENVIRONMENT','ASPNETCORE_URLS','DevelopmentAdmin__Enabled','DevelopmentAdmin__Username','DevelopmentAdmin__Email','DevelopmentAdmin__Password')
++$names = @('ASPNETCORE_ENVIRONMENT','ASPNETCORE_URLS','Authentication__AllowLocalAdminRegistration','JWTKey__Secret')
+ $previous = @{}
+-foreach ($name in $names) { $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
++foreach ($name in $names) { $previous[$name] = [System.Environment]::GetEnvironmentVariable($name, 'Process') }
+ $server = $null
+ try {
+-    $env:ASPNETCORE_ENVIRONMENT = 'Development'
++    $env:ASPNETCORE_ENVIRONMENT = $Environment
+     $env:ASPNETCORE_URLS = $BaseUrl
+-    $env:DevelopmentAdmin__Enabled = 'true'
+-    $env:DevelopmentAdmin__Username = 'week7_admin_' + [Guid]::NewGuid().ToString('N').Substring(0,12)
+-    $env:DevelopmentAdmin__Email = $env:DevelopmentAdmin__Username + '@example.invalid'
+-    $env:DevelopmentAdmin__Password = 'W7!' + [Guid]::NewGuid().ToString('N') + 'aA9'
+-    $dll = Join-Path $projectDir 'bin\Debug\net10.0\23DTHB5_HuynhQuangKiet.dll'
++    $env:Authentication__AllowLocalAdminRegistration = (!$DisableLocalAdminRegistration).ToString()
++    $random = [Security.Cryptography.RandomNumberGenerator]::Create()
++    $keyBytes = New-Object byte[] 64
++    $random.GetBytes($keyBytes)
++    $random.Dispose()
++    $env:JWTKey__Secret = [Convert]::ToBase64String($keyBytes)
++    $dll = Join-Path $projectDir "bin\$Configuration\net10.0\23DTHB5_HuynhQuangKiet.dll"
+     $server = Start-Process -FilePath 'dotnet' -ArgumentList ('"{0}"' -f $dll) -WorkingDirectory $projectDir -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $logDir 'server.log') -RedirectStandardError (Join-Path $logDir 'server-error.log')
+     Add-Type -AssemblyName System.Net.Http
+     $probe = [System.Net.Http.HttpClient]::new()
++    $probe.Timeout = [TimeSpan]::FromSeconds(2)
+     $ready = $false
+     for ($i = 0; $i -lt 60; $i++) {
+         if ($server.HasExited) { throw 'Backend exited. Inspect .artifacts/server-error.log.' }
+-        try { $reply = $probe.GetAsync("$BaseUrl/swagger/v1/swagger.json").GetAwaiter().GetResult(); $ready = $reply.IsSuccessStatusCode } catch { }
++        try { $reply = $probe.GetAsync("$BaseUrl/api/ProductApi").GetAwaiter().GetResult(); $ready = [int]$reply.StatusCode -eq 401 } catch { }
+         if ($ready) { break }
+         Start-Sleep -Milliseconds 250
+     }
+     $probe.Dispose()
+     if (!$ready) { throw 'Backend did not become ready.' }
+-    & (Join-Path $PSScriptRoot 'Test-Week7.ps1') -BaseUrl $BaseUrl
++    & (Join-Path $PSScriptRoot 'Test-Week7.ps1') -BaseUrl $BaseUrl -ExpectAdminDenied:($DisableLocalAdminRegistration -or $Environment -ne 'Development')
+     if ($Swagger) {
+         & node (Join-Path $PSScriptRoot 'Test-Week7Swagger.cjs') $BaseUrl
+         if ($LASTEXITCODE -ne 0) { throw 'Swagger UI checks failed.' }
+     }
+ } finally {
+     if ($server -and !$server.HasExited) { Stop-Process -Id $server.Id }
+-    foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process') }
++    foreach ($name in $names) { [System.Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process') }
+ }
+diff --git a/scripts/Start-Week7Development.ps1 b/scripts/Start-Week7Development.ps1
+index e9027a0..5a0e94e 100644
+--- a/scripts/Start-Week7Development.ps1
++++ b/scripts/Start-Week7Development.ps1
+@@ -1,20 +1,34 @@
+-param([switch]$CreateAdmin, [string]$AdminUsername = 'week7_admin', [string]$AdminEmail = 'week7_admin@example.invalid')
++param(
++    [switch]$InitializeOnly,
++    [ValidateSet('Debug','Release')][string]$Configuration = 'Release',
++    [string]$Url = 'http://localhost:5132'
++)
+ $ErrorActionPreference = 'Stop'
+ $project = Join-Path (Split-Path $PSScriptRoot -Parent) '23DTHB5_HuynhQuangKiet\23DTHB5_HuynhQuangKiet.csproj'
+-$names = @('DevelopmentAdmin__Enabled','DevelopmentAdmin__Username','DevelopmentAdmin__Email','DevelopmentAdmin__Password')
+-$previous = @{}
+-foreach ($name in $names) { $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
+-try {
+-    if ($CreateAdmin) {
+-        $securePassword = Read-Host 'Development Admin password (at least 6 chars, upper/lowercase, digit and symbol)' -AsSecureString
+-        $credential = [PSCredential]::new($AdminUsername, $securePassword)
+-        $env:DevelopmentAdmin__Enabled = 'true'
+-        $env:DevelopmentAdmin__Username = $AdminUsername
+-        $env:DevelopmentAdmin__Email = $AdminEmail
+-        $env:DevelopmentAdmin__Password = $credential.GetNetworkCredential().Password
++# Persist the development signing secret outside the repository, without printing it.
++# Registration itself is performed through the lesson API, with role Admin or User.
++if (!$env:JWTKey__Secret) {
++    [xml]$projectXml = Get-Content -LiteralPath $project
++    $secretsId = [string]$projectXml.Project.PropertyGroup.UserSecretsId
++    $secretsPath = Join-Path $env:APPDATA "Microsoft\UserSecrets\$secretsId\secrets.json"
++    $secrets = @{}
++    if (Test-Path -LiteralPath $secretsPath) {
++        $existing = Get-Content -LiteralPath $secretsPath -Raw | ConvertFrom-Json
++        foreach ($property in $existing.PSObject.Properties) { $secrets[$property.Name] = $property.Value }
++    }
++    if (!$secrets['JWTKey:Secret']) {
++        $random = [Security.Cryptography.RandomNumberGenerator]::Create()
++        $bytes = New-Object byte[] 64
++        $random.GetBytes($bytes)
++        $random.Dispose()
++        # Use the standard .NET User Secrets file; preserve any other settings already there.
++        # This also avoids native stdin/BOM issues in Windows PowerShell 5.
++        $secrets['JWTKey:Secret'] = [Convert]::ToBase64String($bytes)
++        New-Item -ItemType Directory -Path (Split-Path $secretsPath -Parent) -Force | Out-Null
++        [IO.File]::WriteAllText($secretsPath, ($secrets | ConvertTo-Json -Depth 10), [Text.UTF8Encoding]::new($false))
++        Write-Output 'Initialized development JWT signing secret outside the repository. Value not printed.'
+     }
+-    & dotnet run --project $project --launch-profile http
+-    if ($LASTEXITCODE -ne 0) { throw 'Backend exited with an error.' }
+-} finally {
+-    foreach ($name in $names) { [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process') }
+ }
++if ($InitializeOnly) { return }
++& dotnet run --project $project --configuration $Configuration --launch-profile http --urls $Url
++if ($LASTEXITCODE -ne 0) { throw 'Backend exited with an error.' }
+diff --git a/scripts/Test-Week7.ps1 b/scripts/Test-Week7.ps1
+index 09c90a8..cc376e9 100644
+--- a/scripts/Test-Week7.ps1
++++ b/scripts/Test-Week7.ps1
+@@ -1,61 +1,115 @@
+-param([string]$BaseUrl = 'http://localhost:5132')
++param([string]$BaseUrl = 'http://127.0.0.1:5187', [switch]$ExpectAdminDenied)
+ $ErrorActionPreference = 'Stop'
+ Add-Type -AssemblyName System.Net.Http
+ $client = [System.Net.Http.HttpClient]::new()
+ $client.BaseAddress = [Uri]($BaseUrl.TrimEnd('/') + '/')
+ $suffix = [Guid]::NewGuid().ToString('N').Substring(0,12)
+-$username = "week7_$suffix"
+ $password = 'W7!' + [Guid]::NewGuid().ToString('N') + 'aA9'
+ $results = [System.Collections.Generic.List[object]]::new()
++$nameClaim = 'http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name'
++$roleClaim = 'http://schemas.microsoft.com/ws/2008/06/identity/claims/role'
++$createdProductId = $null
++$adminToken = ''
+ function Request([string]$method, [string]$route, $body = $null, [string]$token = '') {
+     $message = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::new($method), $route)
+     if ($null -ne $body) { $message.Content = [System.Net.Http.StringContent]::new(($body | ConvertTo-Json -Depth 8), [Text.Encoding]::UTF8, 'application/json') }
+     if ($token) { $message.Headers.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $token) }
+-    $response = $client.SendAsync($message).GetAwaiter().GetResult()
+-    $raw = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+-    $data = $null
+-    if ($raw.StartsWith('{') -or $raw.StartsWith('[')) { $data = $raw | ConvertFrom-Json }
+-    return @{ Code = [int]$response.StatusCode; Data = $data; Raw = $raw }
++    try {
++        $response = $client.SendAsync($message).GetAwaiter().GetResult()
++        $raw = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
++        $data = $null
++        if ($raw.StartsWith('{') -or $raw.StartsWith('[')) { $data = $raw | ConvertFrom-Json }
++        return @{ Code = [int]$response.StatusCode; Data = $data }
++    } finally { $message.Dispose() }
+ }
+ function Check([string]$name, $response, [int]$expected) {
+-    if ($response.Code -ne $expected) { throw "$name expected $expected, actual $($response.Code). Response body suppressed." }
++    if ($response.Code -ne $expected) { throw "$name expected $expected, actual $($response.Code). Response suppressed." }
+     $results.Add([pscustomobject]@{ Check = $name; Status = $response.Code; Result = 'PASS' })
+ }
++function Registration([string]$username, [string]$role) {
++    return @{username=$username; email="$username@example.invalid"; password=$password; initials='W7'; role=$role}
++}
++function AssertClaims([string]$token, [string]$username, [string]$role) {
++    if (!$token -or $token.Split('.').Length -ne 3) { throw 'JWT missing' }
++    $payload = $token.Split('.')[1].Replace('-','+').Replace('_','/')
++    $payload = $payload.PadRight($payload.Length + ((4 - $payload.Length % 4) % 4), '=')
++    $claims = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($payload)) | ConvertFrom-Json
++    if ($claims.$nameClaim -ne $username -or $claims.$roleClaim -isnot [string] -or $claims.$roleClaim -ne $role -or !$claims.jti -or $claims.exp -le [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -or $claims.iss -ne 'https://localhost:7029' -or $claims.aud -ne 'https://localhost:7029') { throw 'Unexpected JWT ClaimTypes.Name/Role, issuer, audience or expiry.' }
++}
+ try {
++    Check 'Anonymous product listing' (Request GET 'api/ProductApi') 401
++    if ($ExpectAdminDenied) {
++        $adminName = "denied_admin_$suffix"
++        Check 'Admin registration blocked outside local practice' (Request POST 'api/Authenticate/register' (Registration $adminName 'Admin')) 403
++        Check 'Rejected Admin account was not created' (Request POST 'api/Authenticate/login' @{username=$adminName;password=$password}) 401
++        $userName = "public_user_$suffix"
++        Check 'Public User registration remains available' (Request POST 'api/Authenticate/register' (Registration $userName 'User')) 200
++        $login = Request POST 'api/Authenticate/login' @{username=$userName;password=$password}
++        Check 'Public User login' $login 200
++        AssertClaims $login.Data.token $userName 'User'
++        Check 'Public User reads products' (Request GET 'api/ProductApi' $null $login.Data.token) 200
++        return
++    }
++
++    $adminName = "week7_admin_$suffix"
++    $adminRegistration = Registration $adminName 'Admin'
++    Check 'Register Admin via local API' (Request POST 'api/Authenticate/register' $adminRegistration) 200
++    $adminLogin = Request POST 'api/Authenticate/login' @{username=$adminName;password=$password}
++    Check 'Admin login' $adminLogin 200
++    $adminToken = $adminLogin.Data.token
++    AssertClaims $adminToken $adminName 'Admin'
++
+     $swagger = Request GET 'swagger/v1/swagger.json'
+     Check 'Swagger document' $swagger 200
+-    if ($swagger.Data.components.securitySchemes.Bearer.scheme -ne 'bearer') { throw 'Swagger Bearer scheme missing' }
+-    Check 'Anonymous protected endpoint' (Request GET 'api/Authenticate/me') 401
+-    Check 'Anonymous products' (Request GET 'api/ProductApi') 401
+-    $registration = @{ username=$username; email="$username@example.invalid"; password=$password; initials='W7'; role='Admin' }
+-    Check 'Register (attempted Admin role)' (Request POST 'api/Authenticate/register' $registration) 200
+-    Check 'Duplicate registration' (Request POST 'api/Authenticate/register' $registration) 400
+-    Check 'Invalid email/password/initials' (Request POST 'api/Authenticate/register' @{username="bad_$suffix";email='invalid';password='a';initials='TOOLONG'}) 400
+-    $weakPassword = Request POST 'api/Authenticate/register' @{username="weak_$suffix";email="weak_$suffix@example.invalid";password='abcdefghi';initials='W7'}
++    if ($swagger.Data.components.securitySchemes.Bearer.scheme -ne 'bearer' -or $swagger.Data.paths.'/api/Authenticate/me' -or $swagger.Data.paths.'/api/Authenticate/admin') { throw 'Swagger must expose only lesson Authenticate routes and Bearer support.' }
++    Check 'Removed me route' (Request GET 'api/Authenticate/me') 404
++    Check 'Removed admin route' (Request GET 'api/Authenticate/admin') 404
++
++    $userName = "week7_user_$suffix"
++    $registration = Registration $userName 'User'
++    Check 'Register User via API' (Request POST 'api/Authenticate/register' $registration) 200
++    Check 'Duplicate username rejected' (Request POST 'api/Authenticate/register' $registration) 400
++    Check 'Invalid role rejected' (Request POST 'api/Authenticate/register' (Registration "badrole_$suffix" 'SuperAdmin')) 400
++    Check 'Invalid email/password/initials' (Request POST 'api/Authenticate/register' @{username="bad_$suffix";email='invalid';password='a';initials='TOOLONG';role='User'}) 400
++    $weakPassword = Request POST 'api/Authenticate/register' @{username="weak_$suffix";email="weak_$suffix@example.invalid";password='abcdefghi';initials='W7';role='User'}
+     Check 'Identity rejects weak password' $weakPassword 400
+     if (@($weakPassword.Data.errors | ForEach-Object { $_.code }) -notcontains 'PasswordRequiresDigit') { throw 'Expected UserManager password-policy errors' }
+-    Check 'Wrong password' (Request POST 'api/Authenticate/login' @{username=$username;password=($password+'wrong')}) 401
++    Check 'Wrong password' (Request POST 'api/Authenticate/login' @{username=$userName;password=($password+'wrong')}) 401
+     Check 'Unknown account' (Request POST 'api/Authenticate/login' @{username="missing_$suffix";password=$password}) 401
+-    $login = Request POST 'api/Authenticate/login' @{username=$username;password=$password}
++    $login = Request POST 'api/Authenticate/login' @{username=$userName;password=$password}
+     Check 'User login' $login 200
+-    $token = $login.Data.token
+-    if (!$token -or $token.Split('.').Length -ne 3) { throw 'JWT missing' }
+-    $payload = $token.Split('.')[1].Replace('-','+').Replace('_','/')
+-    $payload = $payload.PadRight($payload.Length + ((4 - $payload.Length % 4) % 4), '=')
+-    $claims = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($payload)) | ConvertFrom-Json
+-    if (!$claims.sub -or $claims.unique_name -ne $username -or @($claims.role) -notcontains 'User' -or @($claims.role) -contains 'Admin' -or $claims.exp -le [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()) { throw 'Unexpected JWT claims/roles/expiry' }
+-    $me = Request GET 'api/Authenticate/me' $null $token
+-    Check 'Authenticated user' $me 200
+-    if ($me.Data.id -ne $claims.sub) { throw 'User ID claim mapping mismatch' }
+-    Check 'User reads products' (Request GET 'api/ProductApi' $null $token) 200
+-    Check 'User blocked at Admin endpoint' (Request GET 'api/Authenticate/admin' $null $token) 403
+-    Check 'User blocked from product writes' (Request POST 'api/ProductApi' @{name='should not be created';price=1} $token) 403
+-    Check 'Malformed token' (Request GET 'api/Authenticate/me' $null 'not-a-jwt') 401
+-    if (!$env:DevelopmentAdmin__Username -or !$env:DevelopmentAdmin__Password) { throw 'DevelopmentAdmin environment credentials required for Admin checks' }
+-    $admin = Request POST 'api/Authenticate/login' @{username=$env:DevelopmentAdmin__Username;password=$env:DevelopmentAdmin__Password}
+-    Check 'Admin login' $admin 200
+-    Check 'Admin endpoint' (Request GET 'api/Authenticate/admin' $null $admin.Data.token) 200
+-    Check 'Admin reads products' (Request GET 'api/ProductApi' $null $admin.Data.token) 200
++    $userToken = $login.Data.token
++    AssertClaims $userToken $userName 'User'
++    $baseline = Request GET 'api/ProductApi' $null $adminToken
++    Check 'Admin reads existing products' $baseline 200
++    $baselineJson = ConvertTo-Json -InputObject @($baseline.Data | Sort-Object id) -Depth 10 -Compress
++    Check 'User reads products' (Request GET 'api/ProductApi' $null $userToken) 200
++    Check 'User searches products' (Request GET 'api/ProductApi/search?sortBy=desc' $null $userToken) 200
++    Check 'Malformed token rejected' (Request GET 'api/ProductApi' $null 'not-a-jwt') 401
++    Check 'User cannot create' (Request POST 'api/ProductApi' @{name="forbidden_$suffix";price=1} $userToken) 403
++
++    $product = @{name="Week7 disposable $suffix";price=17.25;description='Temporary authorization check';image=$null;images=@()}
++    $created = Request POST 'api/ProductApi' $product $adminToken
++    Check 'Admin creates disposable product' $created 201
++    $createdProductId = $created.Data.id
++    if (!$createdProductId) { throw 'Created product ID missing' }
++    Check 'User reads product by ID' (Request GET "api/ProductApi/$createdProductId" $null $userToken) 200
++    $update = @{id=$createdProductId;name="Week7 updated $suffix";price=18.50;description='Updated authorization check';image=$null;images=@()}
++    Check 'User cannot update' (Request PUT "api/ProductApi/$createdProductId" $update $userToken) 403
++    Check 'User cannot delete' (Request DELETE "api/ProductApi/$createdProductId" $null $userToken) 403
++    Check 'Admin updates disposable product' (Request PUT "api/ProductApi/$createdProductId" $update $adminToken) 204
++    $readUpdated = Request GET "api/ProductApi/$createdProductId" $null $adminToken
++    Check 'Read updated product' $readUpdated 200
++    if ($readUpdated.Data.name -ne $update.name -or $readUpdated.Data.price -ne $update.price) { throw 'Product update was not persisted' }
++    Check 'Admin deletes disposable product' (Request DELETE "api/ProductApi/$createdProductId" $null $adminToken) 204
++    Check 'Deleted product no longer exists' (Request GET "api/ProductApi/$createdProductId" $null $adminToken) 404
++    $createdProductId = $null
++    $after = Request GET 'api/ProductApi' $null $adminToken
++    Check 'Original products preserved' $after 200
++    if ((ConvertTo-Json -InputObject @($after.Data | Sort-Object id) -Depth 10 -Compress) -ne $baselineJson) { throw 'Original product data changed' }
++} finally {
++    if ($createdProductId -and $adminToken) { $null = Request DELETE "api/ProductApi/$createdProductId" $null $adminToken }
++    $client.Dispose()
+     $results | Format-Table -AutoSize
+-    Write-Output "ALL $($results.Count) CHECKS PASSED. Test account: $username (User). No secrets printed."
+-} finally { $client.Dispose() }
++    Write-Output "Completed $($results.Count) checks. Credentials and JWT values were not printed."
++}
+diff --git a/scripts/Test-Week7Swagger.cjs b/scripts/Test-Week7Swagger.cjs
+index 17cb4eb..9832aa3 100644
+--- a/scripts/Test-Week7Swagger.cjs
++++ b/scripts/Test-Week7Swagger.cjs
+@@ -1,7 +1,7 @@
+ // Optional UI verification: requires playwright (or WEEK7_PLAYWRIGHT_MODULE).
+ const { chromium } = require(process.env.WEEK7_PLAYWRIGHT_MODULE || 'playwright');
+ const { randomUUID } = require('node:crypto');
+-const baseUrl = process.argv[2] || 'http://localhost:5132';
++const baseUrl = process.argv[2] || 'http://127.0.0.1:5187';
+ let stage = 'launch browser';
+ 
+ (async () => {
+@@ -57,23 +57,24 @@ let stage = 'launch browser';
+     }
+ 
+     const suffix = randomUUID().replaceAll('-', '').slice(0, 12);
+-    const username = `swagger_${suffix}`;
++    const username = `swagger_user_${suffix}`;
++    const adminUsername = `swagger_admin_${suffix}`;
+     const password = `W7!${randomUUID()}aA9`;
+-    await execute('GET', '/api/Authenticate/me', null, 401, 'No token rejected');
+-    await execute('POST', '/api/Authenticate/register', { username, password, email: `${username}@example.invalid`, initials: 'SW7' }, 200, 'Registration');
++    await execute('GET', '/api/ProductApi', null, 401, 'No token rejected');
++    await execute('POST', '/api/Authenticate/register', { username, password, email: `${username}@example.invalid`, initials: 'SW7', role: 'User' }, 200, 'User registration');
+     await execute('POST', '/api/Authenticate/login', { username, password: `${password}wrong` }, 401, 'Wrong password rejected');
+     const user = await execute('POST', '/api/Authenticate/login', { username, password }, 200, 'User login returns JWT');
+     if (!user.token || user.token.split('.').length !== 3) throw new Error('Missing JWT');
+     await authorize(user.token);
+-    await execute('GET', '/api/Authenticate/me', null, 200, 'Bearer User accepted');
+     await execute('GET', '/api/ProductApi', null, 200, 'User product listing');
+-    await execute('GET', '/api/Authenticate/admin', null, 403, 'User forbidden at Admin endpoint');
++    await execute('POST', '/api/ProductApi', { name: 'Forbidden Swagger product', price: 1 }, 403, 'User forbidden from product creation');
++    await execute('POST', '/api/Authenticate/register', { username: adminUsername, password, email: `${adminUsername}@example.invalid`, initials: 'SW7', role: 'Admin' }, 200, 'Admin registration through local API');
+     const admin = await execute('POST', '/api/Authenticate/login', {
+-      username: process.env.DevelopmentAdmin__Username,
+-      password: process.env.DevelopmentAdmin__Password
++      username: adminUsername,
++      password
+     }, 200, 'Admin login');
+     await authorize(admin.token);
+-    await execute('GET', '/api/Authenticate/admin', null, 200, 'Admin endpoint accepted');
++    await execute('GET', '/api/ProductApi', null, 200, 'Admin product listing');
+     console.log('ALL 9 SWAGGER UI CHECKS PASSED. No secrets printed.');
+   } finally {
+     await browser.close();
+diff --git a/23DTHB5_HuynhQuangKiet/Models/LoginModel.cs b/23DTHB5_HuynhQuangKiet/Models/LoginModel.cs
+new file mode 100644
+index 0000000..1817600
+--- /dev/null
++++ b/23DTHB5_HuynhQuangKiet/Models/LoginModel.cs
+@@ -0,0 +1,12 @@
++using System.ComponentModel.DataAnnotations;
++
++namespace _23DTHB5_HuynhQuangKiet.Models;
++
++public sealed class LoginModel
++{
++    [Required]
++    public string Username { get; set; } = string.Empty;
++
++    [Required]
++    public string Password { get; set; } = string.Empty;
++}
+diff --git a/23DTHB5_HuynhQuangKiet/Models/RegistrationModel.cs b/23DTHB5_HuynhQuangKiet/Models/RegistrationModel.cs
+new file mode 100644
+index 0000000..deb36af
+--- /dev/null
++++ b/23DTHB5_HuynhQuangKiet/Models/RegistrationModel.cs
+@@ -0,0 +1,21 @@
++using System.ComponentModel.DataAnnotations;
++
++namespace _23DTHB5_HuynhQuangKiet.Models;
++
++public sealed class RegistrationModel
++{
++    [Required, StringLength(256)]
++    public string Username { get; set; } = string.Empty;
++
++    [Required, EmailAddress, StringLength(256)]
++    public string Email { get; set; } = string.Empty;
++
++    [Required, MinLength(6)]
++    public string Password { get; set; } = string.Empty;
++
++    [StringLength(5)]
++    public string? Initials { get; set; }
++
++    [RegularExpression("^(Admin|User)$", ErrorMessage = "Role must be Admin or User.")]
++    public string? Role { get; set; }
++}

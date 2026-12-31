@@ -1,40 +1,41 @@
 using _23DTHB5_HuynhQuangKiet.Models;
 using _23DTHB5_HuynhQuangKiet.Repositories;
 using Microsoft.EntityFrameworkCore;
-using _23DTHB5_HuynhQuangKiet.Authentication;
-using _23DTHB5_HuynhQuangKiet.Models.Authenticate;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.OpenApi;
-using System.Security.Cryptography;
+using System.Security.Claims;
 using System.Text;
 
 var builder = WebApplication.CreateBuilder(args);
-builder.Services.AddDbContext<ApplicationDbcontext>(options =>
+builder.Services.AddDbContext<ApplicationDbContext>(options =>
 options.UseSqlServer(builder.Configuration.GetConnectionString("DefaultConnection")));
 
-builder.Services.AddIdentityCore<User>(options => options.User.RequireUniqueEmail = true)
-    .AddRoles<IdentityRole>()
-    .AddEntityFrameworkStores<ApplicationDbcontext>();
+builder.Services.AddIdentity<User, IdentityRole>(options => options.User.RequireUniqueEmail = true)
+    .AddEntityFrameworkStores<ApplicationDbContext>()
+    .AddDefaultTokenProviders();
 
-var jwtSettings = builder.Configuration.GetSection("JWTKey").Get<JwtSettings>() ?? new JwtSettings();
-if (string.IsNullOrWhiteSpace(jwtSettings.Secret) && builder.Environment.IsDevelopment())
-{
-    // Development convenience: never persisted or printed; restart invalidates old tokens.
-    jwtSettings.Secret = Convert.ToBase64String(RandomNumberGenerator.GetBytes(64));
-}
-if (Encoding.UTF8.GetByteCount(jwtSettings.Secret) < 32 ||
-    string.IsNullOrWhiteSpace(jwtSettings.ValidIssuer) ||
-    string.IsNullOrWhiteSpace(jwtSettings.ValidAudience) ||
-    !double.IsFinite(jwtSettings.TokenExpiryTimeInHour) ||
-    jwtSettings.TokenExpiryTimeInHour <= 0 || jwtSettings.TokenExpiryTimeInHour > 24)
-    throw new InvalidOperationException("Configure JWTKey with a secret of at least 32 bytes, issuer, audience and expiry in (0, 24] hours.");
+var jwtSettings = builder.Configuration.GetSection("JWTKey");
+var secret = jwtSettings["Secret"];
+var expiry = jwtSettings.GetValue<double>("Expiry");
+if (string.IsNullOrWhiteSpace(secret) || Encoding.UTF8.GetByteCount(secret) < 32 ||
+    string.IsNullOrWhiteSpace(jwtSettings["Issuer"]) ||
+    string.IsNullOrWhiteSpace(jwtSettings["Audience"]) ||
+    !double.IsFinite(expiry) || expiry <= 0 || expiry > 24)
+    throw new InvalidOperationException("Configure JWTKey:Secret (at least 32 bytes), Issuer, Audience and Expiry in (0,24] hours. Use development user secrets or server environment variables.");
 
-builder.Services.AddSingleton(jwtSettings);
-builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+builder.Services.AddAuthentication(options =>
+    {
+        options.DefaultScheme = JwtBearerDefaults.AuthenticationScheme;
+        options.DefaultAuthenticateScheme = JwtBearerDefaults.AuthenticationScheme;
+        options.DefaultChallengeScheme = JwtBearerDefaults.AuthenticationScheme;
+        options.DefaultForbidScheme = JwtBearerDefaults.AuthenticationScheme;
+    })
     .AddJwtBearer(options =>
     {
+        options.SaveToken = true;
+        options.RequireHttpsMetadata = !builder.Environment.IsDevelopment();
         options.MapInboundClaims = false;
         options.TokenValidationParameters = new TokenValidationParameters
         {
@@ -42,11 +43,11 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
             ValidateAudience = true,
             ValidateLifetime = true,
             ValidateIssuerSigningKey = true,
-            ValidIssuer = jwtSettings.ValidIssuer,
-            ValidAudience = jwtSettings.ValidAudience,
-            IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(jwtSettings.Secret)),
-            NameClaimType = "unique_name",
-            RoleClaimType = "role",
+            ValidIssuer = jwtSettings["Issuer"],
+            ValidAudience = jwtSettings["Audience"],
+            IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(secret)),
+            NameClaimType = ClaimTypes.Name,
+            RoleClaimType = ClaimTypes.Role,
             ClockSkew = TimeSpan.Zero,
             ValidAlgorithms = [SecurityAlgorithms.HmacSha256]
         };
@@ -87,7 +88,19 @@ builder.Services.AddCors(options =>
 
 var app = builder.Build();
 
-await IdentitySeeder.SeedAsync(app.Services, app.Configuration, app.Environment.IsDevelopment());
+using (var scope = app.Services.CreateScope())
+{
+    var roleManager = scope.ServiceProvider.GetRequiredService<RoleManager<IdentityRole>>();
+    foreach (var role in new[] { "Admin", "User" })
+    {
+        if (!await roleManager.RoleExistsAsync(role))
+        {
+            var result = await roleManager.CreateAsync(new IdentityRole(role));
+            if (!result.Succeeded)
+                throw new InvalidOperationException("Role initialization failed: " + string.Join(", ", result.Errors.Select(error => error.Code)));
+        }
+    }
+}
 
 // Middleware for production error handling
 if (!app.Environment.IsDevelopment())

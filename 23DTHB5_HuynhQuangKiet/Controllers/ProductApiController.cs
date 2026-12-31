@@ -6,7 +6,7 @@ using Microsoft.AspNetCore.Authorization;
 
 [Route("api/[controller]")]
 [ApiController]
-[Authorize]
+[Authorize(Roles = "Admin,User")]
 public class ProductApiController : ControllerBase
 {
     private readonly IproductRepository _productRepository;

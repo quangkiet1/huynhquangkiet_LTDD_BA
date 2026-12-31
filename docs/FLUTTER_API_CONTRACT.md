@@ -1,133 +1,138 @@
-# Hợp đồng API cho Flutter — Tuần 7
+# Hợp đồng API cho Flutter — Tuần 7, Bước 8
 
-Backend ASP.NET Core `net10.0`; giữ SQL Server và dữ liệu sản phẩm của tuần trước. Phản hồi JSON dùng camelCase; khi đọc Map trong Flutter, dùng đúng tên trường bên dưới. Backend dùng mặc định ASP.NET Core, không phân biệt hoa/thường khi nhận tên thuộc tính JSON.
+Hợp đồng hiện tại thay thế bản trước. Chỉ backend được sửa; chưa sửa Flutter. Giữ .NET 10 và Identity/JWT/EF Core 10.0.16.
 
-## BASE_URL
+## URL thực tế
+
+Profile repo: HTTP `http://localhost:5132`, HTTPS `https://localhost:7029`. Lần kiểm thử này chạy Release tại **`http://127.0.0.1:5187`**, tránh tiến trình Debug hiện có. Swagger: `/swagger/index.html` trong Development.
 
 ```dotenv
-# Android Emulator truy cập backend đang chạy trên máy Windows:
-BASE_URL=http://10.0.2.2:5132
+# Máy backend / Android USB sau adb reverse tcp:5132 tcp:5132
+BASE_URL=http://127.0.0.1:5132/api/
 ```
 
-Trên chính máy chạy backend: `http://localhost:5132`. Swagger: `http://localhost:5132/swagger/index.html`. Profile HTTPS: `https://localhost:7029`; thiết bị phải tin cậy chứng chỉ nếu dùng HTTPS. Điện thoại thật dùng IP LAN của máy Windows, cho backend lắng nghe trên địa chỉ LAN và mở cổng tương ứng. HTTP chỉ dùng cho phát triển; triển khai thực tế dùng HTTPS. Không thêm `/api` vào BASE_URL nếu nối nguyên route dưới đây.
+**Giữ `/api/` và dấu `/` cuối.** Flutter nối `BASE_URL + 'Authenticate/login'`. Android Emulator dùng `http://10.0.2.2:5132/api/`; muốn gọi đúng server kiểm thử dùng `http://127.0.0.1:5187/api/`. Điện thoại LAN cần IP/binding phù hợp. Đăng ký Admin thực hành chỉ cho request loopback trên máy backend. HTTP chỉ dùng phát triển; triển khai công khai dùng HTTPS và Production.
 
 ## Đăng ký
 
-`POST /api/Authenticate/register` — không cần Bearer.
+**POST `/api/Authenticate/register`**, không cần Bearer:
 
 ```json
 {
-  "username": "flutter_user",
-  "email": "flutter_user@example.com",
+  "username": "user_demo",
+  "email": "user_demo@example.com",
   "password": "<mat-khau-do-nguoi-dung-nhap>",
-  "initials": "HQK"
+  "initials": "US",
+  "role": "User"
 }
 ```
 
-`username`, `email`, `password` bắt buộc. Email hợp lệ; username/email tối đa 256 ký tự; `initials` tùy chọn, tối đa 5 ký tự. Mật khẩu theo Identity mặc định: ít nhất 6 ký tự, có chữ hoa, chữ thường, chữ số, ký tự đặc biệt.
+Thử Admin: đổi username/email và gửi `"role": "Admin"`. Người dùng được chọn role qua request; không phải tạo Admin bằng script.
+
+- Username/Email/Password bắt buộc; username/email tối đa 256 ký tự, email hợp lệ.
+- Initials tùy chọn, tối đa 5 ký tự. Mật khẩu tối thiểu 6 ký tự, có chữ hoa, chữ thường, chữ số, ký tự đặc biệt theo Identity mặc định.
+- Role không rỗng chỉ chấp nhận chính xác **Admin** hoặc **User**. Role bỏ/null/rỗng vẫn tạo tài khoản nhưng không gán role, đúng luồng tùy chọn của bài; tài khoản đó không vào được API sản phẩm (403).
+- Đăng ký Admin chỉ khi đồng thời **Development**, `Authentication:AllowLocalAdminRegistration=true` và request loopback. appsettings.Development bật tùy chọn thực hành. Ngoài điều kiện này trả **403** trước khi tạo tài khoản; Production luôn chặn dù tùy chọn đặt true.
 
 Thành công **200**:
 
 ```json
-{
-  "status": true,
-  "message": "User created successfully."
-}
+{"status": true, "message": "User created successfully"}
 ```
 
-Tài khoản công khai luôn có role `User`. DTO không có trường `role`; nếu client gửi thêm `role`, trường đó bị bỏ qua và không cấp Admin. Trùng username/email, mật khẩu không đạt hoặc dữ liệu không hợp lệ trả **400**. Lỗi validation từ `[ApiController]` có dạng ProblemDetails với `errors`; lỗi Identity có `status`, `message`, `errors`. Đăng ký không trả token; gọi đăng nhập tiếp theo.
+Trùng username/email hoặc mật khẩu không đạt: **400**, có `status: false`, `message`, có thể thêm `errors`. DTO/role sai: **400** ProblemDetails có `errors`. Lỗi tạo/gán role: **500**, `status: false`, `message`; tài khoản rollback. Đăng ký không trả token.
 
 ## Đăng nhập
 
-`POST /api/Authenticate/login` — không cần Bearer.
+**POST `/api/Authenticate/login`**, không cần Bearer:
 
 ```json
-{
-  "username": "flutter_user",
-  "password": "<mat-khau-do-nguoi-dung-nhap>"
-}
+{"username": "user_demo", "password": "<mat-khau-do-nguoi-dung-nhap>"}
 ```
 
 Thành công **200**:
 
 ```json
-{
-  "status": true,
-  "message": "Logged in successfully.",
-  "token": "<JWT_KHONG_PHAI_TOKEN_THAT>",
-  "expiration": "<thoi-diem-het-han-UTC-dang-ISO-8601>"
-}
+{"status": true, "message": "Logged in successfully", "token": "<JWT_DA_AN_KHONG_PHAI_TOKEN_THAT>"}
 ```
 
-Đọc chính xác `response['token']` và `response['status']` (không phải `Token`, `accessToken` hoặc `success`). Sai mật khẩu hoặc tài khoản không tồn tại trả **401**:
+Đọc chính xác **`data['token']`**, kiểm tra **`data['status'] == true`**; không dùng `Token`, `accessToken` hoặc `success`. Phản hồi dùng camelCase; backend nhận tên thuộc tính JSON không phân biệt hoa/thường. Không có trường expiration riêng; đọc exp từ JWT.
+
+Sai mật khẩu hoặc tài khoản không tồn tại: **401**:
 
 ```json
-{
-  "status": false,
-  "message": "Invalid username or password."
-}
+{"status": false, "message": "Invalid username or password"}
 ```
 
-Thiếu trường bắt buộc trả **400**.
+Thiếu trường bắt buộc: **400**, ProblemDetails.
 
 ## Claim JWT chính xác
 
+Theo prompt bổ sung, authClaims dùng ClaimTypes.Name/Role và GenerateToken tạo JwtSecurityToken trực tiếp. Do đó payload dùng **URI đầy đủ**, không phải role/unique_name:
+
 | Claim | Ý nghĩa | Kiểu |
 | --- | --- | --- |
-| `sub` | `AspNetUsers.Id`, định danh người dùng ổn định | string |
-| `unique_name` | username; backend đọc qua `User.Identity.Name` | string |
-| `role` | `User` hoặc `Admin`; có thể là mảng nếu sau này gán nhiều vai trò | string hoặc array of strings |
-| `exp` | thời điểm hết hạn, Unix timestamp tính bằng **giây**, UTC | number |
-| `nbf` | thời điểm bắt đầu có hiệu lực, Unix seconds | number |
-| `jti` | ID riêng của token | string |
-| `iss` | `Week7ProductApi` | string |
-| `aud` | `Week7Flutter` | string |
+| `http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name` | Username | string |
+| **`http://schemas.microsoft.com/ws/2008/06/identity/claims/role`** | Quyền | **string** khi một role; **array of strings** nếu nhiều role; không có claim nếu không có role |
+| `jti` | ID token | string |
+| `nbf` | Bắt đầu hiệu lực, UTC Unix seconds | number |
+| `exp` | Hết hạn, UTC Unix seconds | number |
+| `iss` | `https://localhost:7029` | string |
+| `aud` | `https://localhost:7029` | string |
 
-Thời hạn mặc định 1 giờ. Backend tắt đổi tên claim (`MapInboundClaims = false`), dùng `NameClaimType = unique_name`, `RoleClaimType = role`; không dùng URI claim dài của `ClaimTypes.Role`. Flutter chuẩn hóa `role` thành danh sách trước khi kiểm tra có `Admin`. Decode JWT chỉ để hiển thị/điều hướng; backend xác minh chữ ký, issuer, audience và hạn dùng ở mỗi request. Tham khảo [hướng dẫn claim mapping của Microsoft](https://learn.microsoft.com/en-us/aspnet/core/security/authentication/claims).
+Không có sub trong bản theo mẫu này. Hạn mặc định **1 giờ**, từ `JWTKey:Expiry`. Issuer/Audience là định danh xác thực, không phải BASE_URL gọi API. Flutter đọc đúng URI role và chuẩn hóa string thành danh sách trước khi xét Admin/User. Decode phục vụ giao diện; backend xác minh chữ ký/thuật toán/issuer/audience/thời hạn. Token của cấu hình cũ có thể không dùng được; đăng nhập lại.
 
-## Gửi Bearer và quyền truy cập
+## Bearer và API sản phẩm
 
 ```http
-Authorization: Bearer <gia-tri-response-token>
+Authorization: Bearer <gia-tri-data-token>
 Content-Type: application/json
 ```
 
-Không thêm dấu ngoặc kép quanh token, không gửi `Bearer Bearer ...` và không đưa token vào URL. Trong Swagger, nút **Authorize** chỉ nhập giá trị token; Swagger tự thêm tiền tố Bearer.
+Không thêm dấu ngoặc kép, không đặt token vào URL. Trong Swagger, Authorize chỉ nhập JWT; Swagger tự thêm Bearer.
 
-| Method | Route | Quyền |
-| --- | --- | --- |
-| GET | `/api/Authenticate/me` | Đã đăng nhập |
-| GET | `/api/Authenticate/admin` | Admin |
-| GET | `/api/ProductApi` | Đã đăng nhập |
-| GET | `/api/ProductApi/{id}` | Đã đăng nhập |
-| GET | `/api/ProductApi/search?keyword=...&sortBy=asc` | Đã đăng nhập |
-| POST | `/api/ProductApi` | Admin |
-| PUT | `/api/ProductApi/{id}` | Admin |
-| DELETE | `/api/ProductApi/{id}` | Admin |
+| Method | Endpoint nối sau BASE_URL | Quyền | Thành công |
+| --- | --- | --- | --- |
+| GET | `ProductApi` | Admin hoặc User | 200, danh sách |
+| GET | `ProductApi/{id}` | Admin hoặc User | 200 hoặc 404 |
+| GET | `ProductApi/search?keyword=...&sortBy=asc` | Admin hoặc User | 200, danh sách |
+| POST | `ProductApi` | Admin | 201, sản phẩm và Location |
+| PUT | `ProductApi/{id}` | Admin | 204 |
+| DELETE | `ProductApi/{id}` | Admin | 204 |
 
-`GET /api/Authenticate/me` trả `{ "id": "<sub>", "username": "<unique_name>", "roles": ["User"] }`. API Admin trả `{ "message": "Admin access granted." }`.
+POST giữ JSON sản phẩm `{ "name": "San pham thu", "price": 17.25, "description": "Mo ta", "image": null, "images": [] }`. PUT thêm id khớp route. Giữ cấu trúc Product/ProductImages, tìm kiếm và sắp xếp.
 
-**401**: chưa có token, token không hợp lệ hoặc đã hết hạn; Flutter đưa về đăng nhập. **403**: đã xác thực nhưng thiếu quyền; hiển thị không có quyền. Đề yêu cầu phân quyền lấy danh sách sản phẩm nhưng không chỉ rõ ma trận quyền: bản này cho người đăng nhập đọc, Admin thêm/sửa/xóa. Các route và JSON sản phẩm giữ nguyên.
+| HTTP lỗi | Cách xử lý |
+| --- | --- |
+| 400 | Validation/trùng tài khoản; PUT kiểm tra id khớp route |
+| 401 | Chưa đăng nhập, token sai/hết hạn, sai mật khẩu: đăng nhập lại |
+| 403 | Thiếu role; hoặc đăng ký Admin ngoài local practice |
+| 404 | Không có sản phẩm/route |
+| 500 | Lỗi server/tạo/gán role; không coi là thành công |
 
-## Khởi chạy và tạo Admin thử phía server
+401/403 từ middleware có thể không có JSON body; xử lý theo HTTP status. Hai route tự bổ sung `/api/Authenticate/me` và `/api/Authenticate/admin` đã bỏ; không còn dùng để kiểm tra quyền.
 
-Từ thư mục solution:
+## Khởi chạy và cấu hình bí mật
 
 ```powershell
 dotnet tool restore
 dotnet restore .\23DTHB5_HuynhQuangKiet\23DTHB5_HuynhQuangKiet.csproj
-dotnet ef database update --project .\23DTHB5_HuynhQuangKiet\23DTHB5_HuynhQuangKiet.csproj -- --environment Development
-powershell -NoProfile -File .\scripts\Start-Week7Development.ps1 -CreateAdmin
+powershell -NoProfile -File .\scripts\Start-Week7Development.ps1 -InitializeOnly
+dotnet ef database update --project .\23DTHB5_HuynhQuangKiet\23DTHB5_HuynhQuangKiet.csproj --configuration Release -- --environment Development
+powershell -NoProfile -File .\scripts\Start-Week7Development.ps1
 ```
 
-Script hỏi mật khẩu bằng nhập kín; username mặc định `week7_admin`, email `week7_admin@example.invalid`. Có thể truyền `-AdminUsername` và `-AdminEmail`. Sau đó đăng nhập bằng tài khoản này qua cùng route login. Script chỉ truyền mật khẩu cho process backend, không ghi vào source hoặc in ra màn hình. Chạy lần sau không tạo mới: bỏ `-CreateAdmin`.
+Script khởi tạo **JWTKey:Secret** một lần vào file .NET User Secrets ngoài repo, giữ lại khóa qua lần chạy sau, không tạo tài khoản Admin. Backend dùng IConfiguration chuẩn; đã bỏ IdentitySeeder/JwtSettings và việc tạo khóa ngẫu nhiên trong API. Có thể cấu hình bằng User Secrets hoặc biến môi trường **JWTKey__Secret**. Khóa tối thiểu 32 byte, không đưa vào Flutter/appsettings/repo; thiếu khóa thì backend từ chối khởi động.
 
-Seeder chỉ bật khi môi trường **Development** và `DevelopmentAdmin:Enabled=true`; dùng `UserManager`/`RoleManager`. Các biến cấu hình tương ứng: `DevelopmentAdmin__Enabled`, `DevelopmentAdmin__Username`, `DevelopmentAdmin__Email`, `DevelopmentAdmin__Password`. Nếu username đã là tài khoản User, seeder từ chối nâng quyền; chọn username Admin mới. Nếu đã là Admin, seeder giữ mật khẩu cũ, không reset.
-
-Trong Development, nếu không cung cấp `JWTKey__Secret`, backend tạo khóa ngẫu nhiên trong bộ nhớ; khởi động lại sẽ vô hiệu token cũ. Muốn giữ hiệu lực qua lần khởi động, cung cấp khóa riêng ít nhất 32 byte bằng cấu hình bí mật phía server. Ngoài Development bắt buộc cấu hình khóa này; không lưu khóa vào ứng dụng Flutter hoặc commit vào appsettings. Issuer, audience và hạn dùng đặt ở `JWTKey` trong `appsettings.json`.
+Cấu hình hiện tại dùng `JWTKey:Secret`, **`JWTKey:Issuer`**, **`JWTKey:Audience`**, **`JWTKey:Expiry`** (giờ), không còn ValidIssuer/ValidAudience/TokenExpiryTimeInHour. Nếu 5132 có server cũ, khởi động lại server của bạn để dùng code mới, hoặc chạy script với `-Url http://127.0.0.1:5187`.
 
 ## Chạy lại kiểm thử
 
-Build trước, sau đó chạy `powershell -NoProfile -File .\scripts\Run-Week7Checks.ps1`. Script tạo tài khoản thử User/Admin với thông tin sinh trong bộ nhớ và dừng server sau khi kiểm tra. Không chạy đồng thời một backend khác trên cổng 5132.
+```powershell
+dotnet build .\23DTHB5_HuynhQuangKiet\23DTHB5_HuynhQuangKiet.csproj -c Release
+powershell -NoProfile -File .\scripts\Run-Week7Checks.ps1
+powershell -NoProfile -File .\scripts\Run-Week7Checks.ps1 -DisableLocalAdminRegistration
+powershell -NoProfile -File .\scripts\Run-Week7Checks.ps1 -Environment Production
+```
 
-Thêm `-Swagger` để kiểm tra cả UI, cần Node.js và Playwright/Chromium đã cài. Có thể chỉ định module qua `WEEK7_PLAYWRIGHT_MODULE` và đường dẫn trình duyệt qua `WEEK7_CHROMIUM_EXECUTABLE`; không cần các thành phần này để chạy backend hoặc bộ kiểm tra HTTP.
+Thêm `-Swagger` cho bộ local nếu có Node.js, Playwright, Chromium; hỗ trợ `WEEK7_PLAYWRIGHT_MODULE`, `WEEK7_CHROMIUM_EXECUTABLE`. HTTP test không cần Playwright. Server kiểm thử riêng dùng cổng 5187 và tự dừng, không dừng server của bạn. Test tạo tài khoản thử, CRUD đúng sản phẩm do test tạo rồi xóa, xác nhận dữ liệu sản phẩm gốc không đổi; không in bí mật.

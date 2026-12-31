@@ -10,7 +10,7 @@ using _23DTHB5_HuynhQuangKiet.Models;
 
 namespace _23DTHB5_HuynhQuangKiet.Migrations
 {
-    [DbContext(typeof(ApplicationDbcontext))]
+    [DbContext(typeof(ApplicationDbContext))]
     [Migration("20261224065520_InitialModel")]
     partial class InitialModel
     {

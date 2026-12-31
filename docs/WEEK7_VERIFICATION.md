@@ -1,5 +1,7 @@
 # Kết quả thực hiện backend Tuần 7
 
+> **Báo cáo lịch sử — đã thay thế về cấu hình hiện tại.** Các kết quả dưới đây thuộc lần triển khai trước, được giữ nguyên. Xem [báo cáo hiện tại](WEEK7_STEP8_VERIFICATION.md) và [hợp đồng Flutter hiện tại](FLUTTER_API_CONTRACT.md).
+
 Ngày kiểm tra: **31/12/2026** (Asia/Saigon).
 
 ## Trạng thái ban đầu và thay đổi

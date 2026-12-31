@@ -1,5 +1,7 @@
 # Week 7 Identity/JWT Implementation Plan
 
+> Historical plan, superseded by `2026-12-31-week7-step8-alignment.md`. Old routes and claims below describe the previous implementation only.
+
 > **For agentic workers:** Use superpowers:executing-plans to implement this plan task by task.
 
 **Goal:** Complete the backend exercise in LTDD Tuan7 V2.docx and the user's five requirements.

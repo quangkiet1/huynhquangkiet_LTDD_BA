@@ -3,9 +3,9 @@ using Microsoft.EntityFrameworkCore;
 
 namespace _23DTHB5_HuynhQuangKiet.Models
 {
-    public class ApplicationDbcontext : IdentityDbContext<User>
+    public class ApplicationDbContext : IdentityDbContext<User>
     {
-        public ApplicationDbcontext(DbContextOptions<ApplicationDbcontext> options) : base(options)
+        public ApplicationDbContext(DbContextOptions<ApplicationDbContext> options) : base(options)
         {
         }
 
