@@ -1,0 +1,6 @@
+@_23DTHB5_HuynhQuangKiet_HostAddress = http://localhost:5132
+
+GET {{_23DTHB5_HuynhQuangKiet_HostAddress}}/weatherforecast/
+Accept: application/json
+
+###
